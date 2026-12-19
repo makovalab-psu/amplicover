@@ -155,8 +155,8 @@ BED format with two record types:
 If you reference Amplicover, please cite:
 
 > Github repository: https://github.com/makovalab-psu/amplicover
->
-> Zenodo DOI: [10.5281/zenodo.19516839](https://doi.org/10.5281/zenodo.19516839)
+
+> Zenodo DOI: [10.5281/zenodo.19516837](https://doi.org/10.5281/zenodo.19516837)
 
 
 
