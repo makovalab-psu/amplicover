@@ -398,7 +398,7 @@ def segregate_arrays_by_fkp(arrays, ampliconics, FKP, KD, arr_seg_cut):
 
 
 
-def merge_arrays_by_rkp(arrays, ampliconics, RKP, KD, arr_mer_cut):
+def merge_arrays_by_rkp(arrays, ampliconics, RKP, KD, arr_mer_cut, fa, chrom):
     if not arrays and not ampliconics:
         return arrays
 
@@ -442,6 +442,11 @@ def merge_arrays_by_rkp(arrays, ampliconics, RKP, KD, arr_mer_cut):
         ratio = (hit / (min(next_end - next_start, win_end - win_start)))
         print(f"[INFO] ARRAY-MERGE-CHECK left={cur_start}-{cur_end}:{Type}, right={next_start}-{next_end}:{next_Type}, W={mode}, hit={hit}, ratio={ratio:.3f}, anchor={anchor}")
         if ratio >= arr_mer_cut:
+            # No merge across an assembly gap: the sequence between the two segments
+            # (0-based, half-open cur_end..next_start) must not contain any N.
+            if cur_end < next_start and "N" in fa.fetch(chrom, cur_end, next_start).upper():
+                i += 1
+                continue
             merged_start = cur_start
             merged_end = next_end
             print(f"[INFO] ARRAY-MERGE {cur_start}-{cur_end}:{Type} and {next_start}-{next_end}:{next_Type} -> {merged_start}-{merged_end}")
@@ -462,7 +467,7 @@ def merge_arrays_by_rkp(arrays, ampliconics, RKP, KD, arr_mer_cut):
     return merged_arrays
 
 
-def whole_screening(df, hn_detect, jacu_detect, hn_elon, jacu_elon, win_ter, len_ter_cut, jacu_ter_soft, jacu_ter_hard, eps_up, min_size, jacu_sep_hard, arr_mer_cut,  arr_seg_cut):
+def whole_screening(df, hn_detect, jacu_detect, hn_elon, jacu_elon, win_ter, len_ter_cut, jacu_ter_soft, jacu_ter_hard, eps_up, min_size, jacu_sep_hard, arr_mer_cut,  arr_seg_cut, fa, chrom):
     df = df.astype({
         "SeqName":  "category",
         "Start":    "int32",
@@ -650,7 +655,7 @@ def whole_screening(df, hn_detect, jacu_detect, hn_elon, jacu_elon, win_ter, len
         pass  
 
     arrays, ampliconics = segregate_arrays_by_fkp(arrays, ampliconics, fkpos_arr, mink_arr, arr_seg_cut)
-    arrays = merge_arrays_by_rkp(arrays, ampliconics, rkpos_arr, mink_arr, arr_mer_cut)
+    arrays = merge_arrays_by_rkp(arrays, ampliconics, rkpos_arr, mink_arr, arr_mer_cut, fa, chrom)
 
     return arrays
 
@@ -1275,6 +1280,9 @@ def main():
 
 
     # --- Run screening ---
+    # The FASTA is opened once for the screening (N check between segments before a merge).
+    screening_chrom = str(df["SeqName"].iloc[0])
+    screening_fa = pysam.FastaFile(args.fasta)
     arrays = whole_screening(
         df,
         hn_detect=args.hn_detect,
@@ -1290,7 +1298,10 @@ def main():
         jacu_sep_hard=args.jacu_sep_hard,
         arr_mer_cut=args.arr_mer_cut,
         arr_seg_cut=args.arr_seg_cut,
+        fa=screening_fa,
+        chrom=screening_chrom,
     )
+    screening_fa.close()
 
     print(f"\n[INFO] Detected arrays: {len(arrays)}")
     # --- Determine output path ---

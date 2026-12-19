@@ -170,6 +170,21 @@ awk -F'\t' 'BEGIN{OFS="\t"} {
 rm -f $FORJAC $REVJAC $MINJAC
 echo "[INFO] TDB created: $TDB"
 
+# Remove the index: the TDB repeats every index column and appends maxJacu and minJacu.
+# Only the last record of each file is compared (no whole-file scan). The index is removed when
+# both records are non-empty and the index record equals the TDB record without its last two
+# columns. Otherwise the index is kept and the run stops.
+index_last_record=$(tail -n 1 "$INDEX")
+tdb_last_record=$(tail -n 1 "$TDB")
+if [ -n "$index_last_record" ] && [ -n "$tdb_last_record" ] && [ "$index_last_record" == "${tdb_last_record%$'\t'*$'\t'*}" ]; then
+    echo "[CMD] rm $INDEX"
+    rm "$INDEX"
+    echo "[INFO] Index removed, its last record matches the TDB: $INDEX"
+else
+    echo "[ERROR] Last record of the index and of the TDB do not match. Index kept: $INDEX" >&2
+    exit 1
+fi
+
 # Step 5: Array calling
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 5: Array calling..."
 echo "[CMD] python3 $SCRIPT_DIR/array/get_arrays.py -i $TDB -o $OUT_BED -f $fasta -w $WIN $ARRAY_OPTS"

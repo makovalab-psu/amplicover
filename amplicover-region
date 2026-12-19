@@ -9,10 +9,15 @@ USAGE_NAME="${AMPLICOVER_INVOKED_AS:-$(basename "$0")}"
 #   1. samtools faidx (target fasta)
 #   2. meryl count (query & target)
 #   3. meryl-lookup dump (query->target, target->target)
-#   4. awk sliding window smoothing (qprop, tmult1_prop, tmult_mean)
+#   4. awk sliding window smoothing (qprop, tmult1_prop, tmult_mean), rows only for windows
+#      whose k-mer starts are all valid (own count > 0)
 #   5. paste -> subsampled TSV for plotting
-#   6. (optional) R GMM threshold estimation + 2D plot
-#   7. python region_classifier.py
+#   6. minimap2 (target mapped to query), run once and used by steps 7 and 9
+#   7. (optional, -e) python estimate_gmm.py GMM class rule; R 2D plot
+#   8. python region_classifier.py (k-mer segmentation, one contiguous run of windows at a time;
+#      sequence without a complete valid window is class GAP)
+#   9. python homologs.py (PAR and other homologous regions from the minimap2 alignments and the
+#      Homologous k-mer segments, final class BED)
 # ============================================================
 
 usage() {
@@ -20,8 +25,8 @@ usage() {
 Usage: $USAGE_NAME [OPTIONS] -t <FILE> -q <FILE>
 
 Required:
-  -t <path>          Target sex chromosome fasta (e.g. Cattle_Y.fasta)
-  -q <path>          Query sex chromosome fasta (e.g. Cattle_X.fasta)
+  -t <path>          Target sequence fasta: the sequence being annotated (e.g. Cattle_Y.fasta)
+  -q <path>          Comparison sequence fasta: the sequence the target is compared with (e.g. Cattle_X.fasta)
 
 Optional:
   -o <path>          Output directory  [.]
@@ -34,11 +39,16 @@ Meryl:
 Smoothing:
   -w <int>           Sliding window size (bp)  [10000]
 
-Threshold (manual override; else -e or hardcoded fallback):
-  -Q <float>         Homologous threshold for query proportion  [0.60]
-  -M <float>         Ampliconic threshold for target mult1 proportion  [0.25]
+Threshold (constant rule; per-position classes come from the GMM rule with -e):
+  -Q <float>         Homologous threshold for the shared k-mer fraction  [0.70]
+  -M <float>         Ampliconic threshold for the single-copy k-mer fraction  [0.25]
   -A <float>         Satellite threshold for target mean multiplicity  [200]
-  -e                 Enable R K-means auto-estimation of thresholds
+  -e                 Per-position classes from two lines fitted on the shared k-mer fraction and sqrt(single-copy k-mer fraction) (2D GMM) instead of -Q/-M
+
+PAR and other homologous regions (minimap2 alignments and Homologous k-mer segments):
+  -I <float>         Model fitting with -e only: minimum gap-compressed identity of an alignment counted as present, percent  [98]
+  -G <int>           Maximum gap between Homologous alignments and segments joined into one chain (bp)  [100000]
+  -N <int>           Minimum span of a chain. Shorter chains are discarded (bp)  [100000]
 
 Python annotator:
   -T <int>           Tolerance buffer (bp)  [10000]
@@ -47,11 +57,12 @@ Python annotator:
   -S <int>           Short homologous region cutoff (bp)  [100000]
   -B <int>           Boundary refinement search range (bp)  [10000]
   -W <int>           Slope calculation window size (bp)  [2000]
-  -F <int>           Smoothing window offset for end correction (bp)  [10000]
+  -F <int>           Accepted for compatibility and not used. The end of every run of windows is
+                     extended by the window size (-w) and the k-mer size (-k)  [10000]
 
 Path override (long-only, rare):
   --annotator <path>     Path to region_classifier.py  [<SCRIPT_DIR>/region/region_classifier.py]
-  --rscript <path>       Path to estimate_threshold.R  [<SCRIPT_DIR>/region/estimate_threshold.R]
+  --rscript <path>       Path to plot_threshold.R  [<SCRIPT_DIR>/region/plot_threshold.R]
 
 Other:
   -h                 Help
@@ -83,14 +94,22 @@ SHORT_CUTOFF=100000
 WIN_BOUNDARY=10000
 SLOPE_WIN=2000
 WINDOW_OFFSET=10000
+MIN_ALN_IDENTITY=98
+CHAIN_GAP=100000
+MIN_INTERVAL_LENGTH=100000
+# Window of the final per-chain density fit (PAR or HOMOLOGOUS), in k-mer start positions.
+# Recomputed from the raw counts in step 9. Separate from the sliding window -w of steps 4 to 8.
+DENSITY_WINDOW=5000
 OUTDIR="."
 ANNOTATOR="$SCRIPT_DIR/region/region_classifier.py"
-RSCRIPT="$SCRIPT_DIR/region/estimate_threshold.R"
+RSCRIPT="$SCRIPT_DIR/region/plot_threshold.R"
+GMM_SCRIPT="$SCRIPT_DIR/region/estimate_gmm.py"
+HOMOLOGS_SCRIPT="$SCRIPT_DIR/region/homologs.py"
 
 # ============================================================
 # Parse arguments
 # ============================================================
-while getopts "t:q:o:k:p:m:w:Q:M:A:eT:L:E:S:B:W:F:-:h" opt; do
+while getopts "t:q:o:k:p:m:w:Q:M:A:eT:L:E:S:B:W:F:I:G:N:-:h" opt; do
     case $opt in
         t) TARGET_FASTA="$OPTARG" ;;
         q) QUERY_FASTA="$OPTARG" ;;
@@ -110,6 +129,9 @@ while getopts "t:q:o:k:p:m:w:Q:M:A:eT:L:E:S:B:W:F:-:h" opt; do
         B) WIN_BOUNDARY="$OPTARG" ;;
         W) SLOPE_WIN="$OPTARG" ;;
         F) WINDOW_OFFSET="$OPTARG" ;;
+        I) MIN_ALN_IDENTITY="$OPTARG" ;;
+        G) CHAIN_GAP="$OPTARG" ;;
+        N) MIN_INTERVAL_LENGTH="$OPTARG" ;;
         -) case "${OPTARG}" in
                annotator) ANNOTATOR="${!OPTIND}"; OPTIND=$((OPTIND+1)) ;;
                rscript)   RSCRIPT="${!OPTIND}";   OPTIND=$((OPTIND+1)) ;;
@@ -124,6 +146,12 @@ shift $((OPTIND-1))
 if [[ -z "$TARGET_FASTA" || -z "$QUERY_FASTA" ]]; then
     echo "ERROR: -t, -q are required."
     usage
+fi
+
+if ! command -v minimap2 &> /dev/null; then
+    echo "[ERROR] minimap2 not found!" >&2
+    echo "Please export PATH of minimap2 binary" >&2
+    exit 1
 fi
 
 # ============================================================
@@ -213,21 +241,33 @@ QPROP_BG="${OUTDIR}/${QUERY_BASE}.${TARGET_BASE}.Qprop.w${WINDOW}.bedGraph"
 TMULT1_BG="${OUTDIR}/${TARGET_BASE}.${TARGET_BASE}.Tmult1.w${WINDOW}.bedGraph"
 TMULT_MEAN_BG="${OUTDIR}/${TARGET_BASE}.${TARGET_BASE}.Tmean.w${WINDOW}.bedGraph"
 
+# Agreed GAP rule (CLAUDE_GAP_PATCH_INSTRUCTIONS_20261214, sections 1 and 2):
+#   - A k-mer start is valid when its own-chromosome count (target->target dump) is > 0.
+#     Own count 0 is a position where the k-mer could not be measured (filled by step 3.5).
+#     A partner count of 0 with own count > 0 is a valid k-mer absent from the partner.
+#   - Validity is decided from the own count, before the counts become indicators.
+#   - A row is written only for a window whose W k-mer starts are all valid.
+#     The three tracks use the same filter, so they keep identical coordinates.
+#   - Retained rows keep the formulas and the denominator W. The window keeps sliding
+#     across invalid positions. Coordinates are not renumbered and no row is filled in.
+# ok = validity of the current k-mer start, c[] = validity of the W starts in the window,
+# n = number of valid starts in the window.
 if [[ ! -f "$QPROP_BG" ]]; then
     echo "  Smoothing qprop..."
-    awk -v W="$WINDOW" 'BEGIN{FS=OFS="\t"}{b=($4>0);i=$2;idx=i%W;if(i<W){a[idx]=b;s+=b}else{s-=a[idx];a[idx]=b;s+=b} if(i>=W-1){st=i-W+1;print $1,st,st+1,s/W}}' \
-        "$QUERY_TARGET_DUMP" > "$QPROP_BG"
+    paste "$TARGET_TARGET_DUMP" "$QUERY_TARGET_DUMP" \
+        | awk -v W="$WINDOW" 'BEGIN{FS=OFS="\t"}{if($1!=$5||$2!=$6){print "ERROR: own and partner dump rows differ at row " NR > "/dev/stderr"; exit 1} ok=($4>0)?1:0; b=($8>0);i=$2;idx=i%W;if(i<W){a[idx]=b;s+=b;c[idx]=ok;n+=ok}else{s-=a[idx];a[idx]=b;s+=b;n-=c[idx];c[idx]=ok;n+=ok} if(i>=W-1 && n==W){st=i-W+1;print $1,st,st+1,s/W}}' \
+        > "$QPROP_BG"
 fi
 
 if [[ ! -f "$TMULT1_BG" ]]; then
     echo "  Smoothing tmult1_prop..."
-    awk -v W="$WINDOW" 'BEGIN{FS=OFS="\t"}{r=($4==1)?1:0; i=$2; idx=i%W; if(i<W){a[idx]=r;s+=r}else{s-=a[idx];a[idx]=r;s+=r} if(i>=W-1){st=i-W+1;print $1,st,st+1,s/W}}' \
+    awk -v W="$WINDOW" 'BEGIN{FS=OFS="\t"}{ok=($4>0)?1:0; r=($4==1)?1:0; i=$2; idx=i%W; if(i<W){a[idx]=r;s+=r;c[idx]=ok;n+=ok}else{s-=a[idx];a[idx]=r;s+=r;n-=c[idx];c[idx]=ok;n+=ok} if(i>=W-1 && n==W){st=i-W+1;print $1,st,st+1,s/W}}' \
         "$TARGET_TARGET_DUMP" > "$TMULT1_BG"
 fi
 
 if [[ ! -f "$TMULT_MEAN_BG" ]]; then
     echo "  Smoothing tmult_mean..."
-    awk -v W="$WINDOW" 'BEGIN{FS=OFS="\t"}{v=$4; i=$2; idx=i%W; if(i<W){a[idx]=v;s+=v}else{s-=a[idx];a[idx]=v;s+=v} if(i>=W-1){st=i-W+1;print $1,st,st+1,s/W}}' \
+    awk -v W="$WINDOW" 'BEGIN{FS=OFS="\t"}{ok=($4>0)?1:0; v=$4; i=$2; idx=i%W; if(i<W){a[idx]=v;s+=v;c[idx]=ok;n+=ok}else{s-=a[idx];a[idx]=v;s+=v;n-=c[idx];c[idx]=ok;n+=ok} if(i>=W-1 && n==W){st=i-W+1;print $1,st,st+1,s/W}}' \
         "$TARGET_TARGET_DUMP" > "$TMULT_MEAN_BG"
 fi
 
@@ -246,48 +286,75 @@ if [[ ! -f "$PLOT_TSV" ]]; then
 fi
 
 # ============================================================
-# Step 6: (optional) R K-means threshold estimation + 2D plot
+# Step 6: minimap2, target mapped to query (run once, used by the GMM rule and by the homologs step)
 # ============================================================
-echo "=== Step 6: Threshold estimation ==="
+echo "=== Step 6: minimap2 alignment ==="
+XY_PAF="${OUTDIR}/${TARGET_BASE}.${QUERY_BASE}.asm10.paf"
+
+# The chromosome being annotated (-t) is the minimap2 query: minimap2 reports the best
+# reference match for every part of its query sequence.
+# -U10,1000 bounds the minimizer occurrence cutoff that minimap2 infers from -f: at least 10,
+# at most 1000. The minimap2 option -e 500 is unrelated to the -e of this script.
+# The PAF is written again on every run, so it always comes from this command.
+MINIMAP2_COMMAND=(minimap2 -x asm10 -c -f 0.0002 -U10,1000 -e 500 --cap-sw-mem 4g -z 200,200 --secondary=no -t "$THREADS" "$QUERY_FASTA" "$TARGET_FASTA")
+echo "  ${MINIMAP2_COMMAND[*]} > $XY_PAF"
+"${MINIMAP2_COMMAND[@]}" > "$XY_PAF"
+
+# ============================================================
+# Step 7: (optional, -e) GMM class rule + 2D plot
+# ============================================================
+echo "=== Step 7: Threshold estimation ==="
 THRESH_TXT="${OUTDIR}/${TARGET_BASE}.threshold.txt"
-PLOT_PDF="${OUTDIR}/${TARGET_BASE}.2Dplot.pdf"
+PLOT_PDF="${OUTDIR}/${TARGET_BASE}.shared_vs_single_copy_kmer_fraction.pdf"
+PLOT_PDF_SQRT="${OUTDIR}/${TARGET_BASE}.shared_vs_sqrt_single_copy_kmer_fraction.pdf"
+PLOT_PDF_HIST="${OUTDIR}/${TARGET_BASE}.2Dplot_mult_hist.pdf"
+GMM_MODEL="${OUTDIR}/${TARGET_BASE}.gmm.tsv"
+GMM_WINDOWS="${OUTDIR}/${TARGET_BASE}.gmm.windows.tsv"
 
-if [[ "$ESTIMATE_THRESH" == true ]]; then
-    echo "  Running K-means threshold estimation..."
-    Rscript "$RSCRIPT" "$PLOT_TSV" "$THRESH_TXT" "$PLOT_PDF"
-
-    # Read estimated thresholds, but keep manually specified ones
-    [[ -z "$QPROP_THRESH" ]]      && QPROP_THRESH=$(awk -F"\t" '$1=="qprop_thresh"{print $2}' "$THRESH_TXT")
-    [[ -z "$TMULT1_THRESH" ]]     && TMULT1_THRESH=$(awk -F"\t" '$1=="tmult1_thresh"{print $2}' "$THRESH_TXT")
-    [[ -z "$TMULT_MEAN_THRESH" ]] && TMULT_MEAN_THRESH=$(awk -F"\t" '$1=="tmult_mean_thresh"{print $2}' "$THRESH_TXT")
-    echo "  Thresholds: qprop=${QPROP_THRESH}, tmult1=${TMULT1_THRESH}, tmult_mean=${TMULT_MEAN_THRESH}"
-fi
-
-# Hardcoded fallback for any still-unset thresholds
-[[ -z "$QPROP_THRESH" ]]      && QPROP_THRESH=0.60
+# Hardcoded fallback for any unset thresholds
+[[ -z "$QPROP_THRESH" ]]      && QPROP_THRESH=0.70
 [[ -z "$TMULT1_THRESH" ]]     && TMULT1_THRESH=0.25
 [[ -z "$TMULT_MEAN_THRESH" ]] && TMULT_MEAN_THRESH=200
 
+GMM_ANNOTATOR_ARGS=()
+GMM_PLOT_ARGS=()
+if [[ "$ESTIMATE_THRESH" == true ]]; then
+    echo "  Running GMM class-rule estimation..."
+    echo "  python3 $GMM_SCRIPT --input $PLOT_TSV --paf $XY_PAF --min-aln-identity $MIN_ALN_IDENTITY --model-out $GMM_MODEL --windows-out $GMM_WINDOWS"
+    GMM_EXIT=0
+    python3 "$GMM_SCRIPT" --input "$PLOT_TSV" --paf "$XY_PAF" --min-aln-identity "$MIN_ALN_IDENTITY" --model-out "$GMM_MODEL" --windows-out "$GMM_WINDOWS" || GMM_EXIT=$?
+    if [[ "$GMM_EXIT" -eq 0 ]]; then
+        GMM_ANNOTATOR_ARGS=(--gmm-model "$GMM_MODEL")
+        GMM_PLOT_ARGS=("$GMM_MODEL" "$GMM_WINDOWS")
+    elif [[ "$GMM_EXIT" -eq 3 ]]; then
+        # estimate_gmm.py exit code 3 = EM did not converge or no homologous line found
+        echo "WARNING: GMM class rule could not be estimated. Continuing with constant thresholds qprop=${QPROP_THRESH}, tmult1=${TMULT1_THRESH}." >&2
+    else
+        echo "ERROR: estimate_gmm.py failed with exit code ${GMM_EXIT}." >&2
+        exit "$GMM_EXIT"
+    fi
+fi
+
 echo "  Final thresholds: qprop=${QPROP_THRESH}, tmult1=${TMULT1_THRESH}, tmult_mean=${TMULT_MEAN_THRESH}"
 
-# Generate 2D plot if R script exists and not already generated by -e
-if [[ "$ESTIMATE_THRESH" != true && -f "$RSCRIPT" ]]; then
-    echo "  Generating 2D plot with current thresholds..."
-    Rscript "$RSCRIPT" "$PLOT_TSV" "$THRESH_TXT" "$PLOT_PDF" "$QPROP_THRESH" "$TMULT1_THRESH" "$TMULT_MEAN_THRESH"
+# Generate 2D plot if R script exists
+if [[ -f "$RSCRIPT" ]]; then
+    echo "  Generating 2D plot..."
+    Rscript "$RSCRIPT" "$PLOT_TSV" "$THRESH_TXT" "$PLOT_PDF" "$PLOT_PDF_SQRT" "$PLOT_PDF_HIST" "$QPROP_THRESH" "$TMULT1_THRESH" "$TMULT_MEAN_THRESH" "${GMM_PLOT_ARGS[@]}"
 fi
 
 # ============================================================
-# Step 7: python region_classifier.py
+# Step 8: python region_classifier.py
 # ============================================================
-echo "=== Step 7: Running region classifier ==="
-OUTPUT_BED="${OUTDIR}/${TARGET_BASE}.class.bed"
+echo "=== Step 8: Running region classifier ==="
+KMER_BED="${OUTDIR}/${TARGET_BASE}.kmer_class.bed"
 
 python3 "$ANNOTATOR" \
     --qprop "$QPROP_BG" \
     --tmult1 "$TMULT1_BG" \
     --tmult-mean "$TMULT_MEAN_BG" \
     --fai "${TARGET_FASTA}.fai" \
-    --output "$OUTPUT_BED" \
+    --output "$KMER_BED" \
     --qprop-thresh "$QPROP_THRESH" \
     --tmult1-thresh "$TMULT1_THRESH" \
     --tmult-mean-thresh "$TMULT_MEAN_THRESH" \
@@ -297,7 +364,37 @@ python3 "$ANNOTATOR" \
     --short-cutoff "$SHORT_CUTOFF" \
     --win-boundary "$WIN_BOUNDARY" \
     --slope-win "$SLOPE_WIN" \
-    --window-offset "$WINDOW_OFFSET"
+    --window-offset "$WINDOW_OFFSET" \
+    --window-size "$WINDOW" \
+    --kmer "$KMER" \
+    "${GMM_ANNOTATOR_ARGS[@]}"
+
+# ============================================================
+# Step 9: minimap2 alignments of step 6 + Homologous k-mer segments -> PAR and other homologous regions -> final class BED
+# ============================================================
+echo "=== Step 9: PAR and other homologous regions ==="
+OUTPUT_BED="${OUTDIR}/${TARGET_BASE}.class.bed"
+HOMOLOGS_PREFIX="${OUTDIR}/${TARGET_BASE}.homologs"
+
+echo "  Chain options: chaining gap=${CHAIN_GAP} bp, min chain span=${MIN_INTERVAL_LENGTH} bp, density window=${DENSITY_WINDOW} k-mer starts"
+
+python3 "$HOMOLOGS_SCRIPT" \
+    --paf "$XY_PAF" \
+    --alignment-command "${MINIMAP2_COMMAND[*]}" \
+    --windows "$PLOT_TSV" \
+    --window-size "$WINDOW" \
+    --density-window-size "$DENSITY_WINDOW" \
+    --output-prefix "$HOMOLOGS_PREFIX" \
+    --class-bed "$KMER_BED" \
+    --output-bed "$OUTPUT_BED" \
+    --query-target-dump "$QUERY_TARGET_DUMP" \
+    --target-target-dump "$TARGET_TARGET_DUMP" \
+    --kmer "$KMER" \
+    --qprop-thresh "$QPROP_THRESH" \
+    --tmult1-thresh "$TMULT1_THRESH" \
+    --chain-gap "$CHAIN_GAP" \
+    --min-interval-length "$MIN_INTERVAL_LENGTH" \
+    "${GMM_ANNOTATOR_ARGS[@]}"
 
 echo "=== Done ==="
 echo "Output: $OUTPUT_BED"

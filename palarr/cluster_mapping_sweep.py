@@ -340,7 +340,7 @@ def map_and_extract(seed_arm, query_arms, arms_seqs, outdir,
             log, prefix=prefix)
     run_cmd(f"samtools index {aln_bam}", log, prefix=prefix)
 
-    # Primary only (-F 0x900: exclude both secondary and supplementary alignments)
+    # Primary only (-F 0x900: removes both secondary and supplementary)
     run_cmd(f"samtools view -b -F 0x900 {aln_bam} > {primary_bam}", log, prefix=prefix)
     run_cmd(f"samtools index {primary_bam}", log, prefix=prefix)
 

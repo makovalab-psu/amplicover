@@ -1,14 +1,16 @@
 #!/bin/bash
 # tile_driver.sh — one region: slice -> minimap -> auto copy-number -> tiling DP -> QC figure
-# usage: tile_driver.sh <prefix> <Y_fasta> <contig> <start> <end> <arms.fasta> [outdir]
+# usage: tile_driver.sh <prefix> <Y_fasta> <contig> <start> <end> <arms.fasta> [outdir] [k] [threads] [remap query coverage]
 set -euo pipefail
 
 PREFIX="$1"; YFA="$2"; CTG="$3"; START="$4"; END="$5"; ARMS="$6"; OUT="${7:-.}"; K="${8:-21}"; THREADS="${9:-8}"
 
 PYDIR="$(cd "$(dirname "$0")" && pwd)"   # this script's dir (co-located est_copynum/tile_dp)
-MIN_ID=0.80; TAU=0.80; DELTA=0
+MIN_ID=0.80; TAU="${10:-0.80}"; DELTA=0
 MM2_OPTS="-c -x asm20 -k 15 -r 5000,100000 --secondary=yes -N 500 -p 0.1"
 
+YFA=$(realpath "$YFA")
+ARMS=$(realpath "$ARMS")
 mkdir -p "$OUT"; cd "$OUT"
 
 # 1. region slice (python; softmask/case preserved; faidx unreliable on these fastas)

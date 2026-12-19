@@ -12,7 +12,7 @@ Amplicon identification tool for vertebrate sex chromosomes based on k-mers, und
 - [minimap2](https://github.com/lh3/minimap2)
 - samtools
 - bedtools
-- R with ggplot2, patchwork and hexbin
+- R
 
 
 ## Installation
@@ -65,7 +65,7 @@ Run each module separately. Use `amplicover <subcommand> -h` for its options.
 amplicover region -t <target.fasta> -q <comparison.fasta> [-o region_out] [-p 4] [-m 10] [-e]
 ```
 
-`-t` is the chromosome being annotated. `-q` is the comparison chromosome. `-e` estimates thresholds with R K-means. Without `-e`, thresholds are set by `-Q` (shared k-mer fraction, default 0.60), `-M` (single-copy k-mer fraction, default 0.25) and `-A` (mean k-mer multiplicity, default 200).
+`-t` is the chromosome being annotated. `-q` is the comparison chromosome. `-e` estimates classification boundaries with a 2D GMM. Without `-e`, thresholds are set by `-Q` (shared k-mer fraction, default 0.70), `-M` (single-copy k-mer fraction, default 0.25) and `-A` (mean k-mer multiplicity, default 200).
 
 ### Tandem arrays
 
@@ -94,7 +94,7 @@ amplicover palarr-db [-d <asm.meryl>] [-p <prefix>] [-t 4] [-m 20] <asm.fasta>
 amplicover palarr [-R <chr:start-end>] [-p <prefix>] [-t 4] [-o palarr_out] <asm.fasta> <F.smooth.bedGraph> <R.smooth.bedGraph>
 ```
 
-Use the sequence name and candidate region for `<chr:start-end>` (0-based, half-open). `-R` selects the region and enables arm copy-number estimation and tiling before clustering.
+Use the sequence name and candidate region for `<chr:start-end>` (0-based, half-open). Arm remapping, copy-number estimation and tiling run on the specified region, or on the whole chromosome if `-R` is omitted.
 
 ### Examples
 
@@ -128,10 +128,9 @@ amplicover palarr -R chrY:1000000-3000000 -p region1 -t 4 -o palarr_out asm.fast
 
 ### Region classification
 
-- `<target>.class.bed`: PAR, TRANSPOSED, ANCESTRAL and AMPLICONIC annotation in colored BED9 format
-- `<target>.threshold.txt`: classification thresholds
-- `<target>.2Dplot.pdf` and `<target>.2Dplot_sqrt.pdf`: classification plots
-- `<target>.2Dplot_mult_hist.pdf`: multiplicity histograms
+- `<target>.class.bed`: final sequence-class annotation for viewing in IGV
+- `<target>.shared_vs_single_copy_kmer_fraction.pdf`: classification plot
+- `<target>.shared_vs_sqrt_single_copy_kmer_fraction.pdf`: classification plot with a square-root-transformed single-copy k-mer fraction
 
 `<target>` is derived from the target FASTA basename. Files are written to the directory specified by `-o`.
 

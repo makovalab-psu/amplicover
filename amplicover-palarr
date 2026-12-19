@@ -60,6 +60,7 @@ Dedup options:
 Lineage sorting options:
   -m <int>           Min arm size to include  [0]
   -k <int>           Copy-number k-mer size [21]
+  -q <float>         Minimum remap query coverage  [0.80]
   -K <int>           sibeliaz k-mer size  [15]
   -A <int>           sibeliaz k-mer abundance filter  [150]
   -B <int>           maf2synteny minimum block size  [500]
@@ -82,7 +83,7 @@ EOF
     exit 0
 }
 
-while getopts "o:p:t:R:T:D:S:M:L:E:e:C:j:x:P:g:k:d:m:K:A:B:n:N:s:c:O:h" opt; do
+while getopts "o:p:t:R:T:D:S:M:L:E:e:C:j:x:P:g:k:q:d:m:K:A:B:n:N:s:c:O:h" opt; do
     case $opt in
         o) OUTDIR="$OPTARG" ;;
         p) PREFIX="$OPTARG" ;;
@@ -101,6 +102,7 @@ while getopts "o:p:t:R:T:D:S:M:L:E:e:C:j:x:P:g:k:d:m:K:A:B:n:N:s:c:O:h" opt; do
         P) REJOIN_OPTS="$REJOIN_OPTS --min_pal_len $OPTARG" ;;
 	g) GROUP_OPTS="$GROUP_OPTS --pal_overlap_min $OPTARG" ;;
 	k) LINEAGE_OPTS="$LINEAGE_OPTS --copynum_k $OPTARG" ;;
+        q) LINEAGE_OPTS="$LINEAGE_OPTS --remap-coverage $OPTARG" ;;
         d) DEDUP_OPTS="$DEDUP_OPTS --overlap_threshold $OPTARG" ;;
         m) LINEAGE_OPTS="$LINEAGE_OPTS --min_size $OPTARG" ;;
         K) LINEAGE_OPTS="$LINEAGE_OPTS --sibeliaz_k $OPTARG" ;;
@@ -175,6 +177,8 @@ python3 "$SCRIPT_DIR/palarr/run_inner_rejoin.py" \
     --output "$REFINED_BED" \
     --workdir "$INNER_TMP" \
     $REJOIN_OPTS
+echo "[CMD] rm -r $INNER_TMP"
+rm -r "$INNER_TMP"
 
 
 # Step 3: Rescue clipped

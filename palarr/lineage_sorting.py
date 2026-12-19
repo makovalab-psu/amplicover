@@ -7,6 +7,9 @@ Palindrome arm lineage identification via block decomposition (SibeliaZ + maf2sy
 Pipeline:
   1. Filter grouped BED: top-level paired arm (arm1/arm2) + unpair, size >= --min_size
   2. bedtools getfasta -> arms.fasta
+  2b. Re-map the arms, estimate copy number and tile per-copy (tile_driver.sh) -> remap.tiled.fa,
+      copied to arms.fasta. Always runs. With --region it targets that region; without --region
+      it targets the whole chromosome of a single-sequence reference FASTA.
   3. SibeliaZ -k <K> -> alignment.maf
   4. maf2synteny -b <B> -> genomes_permutations.txt
   5. Parse permutations -> {arm_name: [signed int list]}
@@ -117,8 +120,8 @@ def filter_bed(bed_path, out_bed, min_size):
             fo.write(f"{f[0]}\t{f[1]}\t{f[2]}\t{name}\n")
             n_kept += 1
     print(f"[STEP 1] Kept {n_kept} arms", flush=True)
-    if n_kept < 2:
-        print(f"[NO_PALARRAY] Only {n_kept} arm passed filter (need >=2); no palindrome array", file=sys.stderr); sys.exit(42)
+    if n_kept < 1:
+        print(f"[NO_PALARRAY] Only {n_kept} arm passed filter (need >=1); no palindrome array", file=sys.stderr); sys.exit(42)
 
 
 # ============================================================
@@ -451,14 +454,14 @@ def save_labels(arms, perms, labels, probabilities, out_tsv):
     print(f"[INFO] Saved cluster labels: {out_tsv}", flush=True)
 
 
-def run_remap(arms_fasta, ref_path, region, outdir, copynum_k, threads):
+def run_remap(arms_fasta, ref_path, region, outdir, copynum_k, threads, remap_coverage):
     """Re-map Otsu arms to the region and tile per-copy (tile_driver.sh, same dir).
     Returns the tiled per-copy FASTA (arms_remap) to feed SibeliaZ."""
     print(f"\n[STEP 2b] Re-mapping arms + tiling copies (region={region})", flush=True)
     chrom, se = region.rsplit(':', 1)
     start, end = se.split('-')
     driver = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tile_driver.sh")
-    cmd = f"bash {driver} remap {ref_path} {chrom} {start} {end} {arms_fasta} {outdir} {copynum_k} {threads}"
+    cmd = f"bash {driver} remap {ref_path} {chrom} {start} {end} {arms_fasta} {outdir} {copynum_k} {threads} {remap_coverage}"
     print(f"[CMD] remap (tile_driver): {cmd}", flush=True)
     rc = subprocess.run(cmd, shell=True).returncode
     if rc == 42:                                        # no significant peak -> not an array; propagate skip
@@ -470,6 +473,21 @@ def run_remap(arms_fasta, ref_path, region, outdir, copynum_k, threads):
     if not os.path.exists(remap_fa):
         sys.exit(f"[FATAL] remap did not produce {remap_fa}")
     return remap_fa
+
+def full_chromosome_region(ref_path):
+    """contig:0-length of the single sequence of the reference FASTA."""
+    names = []
+    length = 0
+    with open(ref_path) as f:
+        for line in f:
+            if line.startswith('>'):
+                names.append(line[1:].split()[0])
+            else:
+                length += len(line.strip())
+    if len(names) != 1:
+        sys.exit(f"[FATAL] --region not given and {ref_path} holds {len(names)} sequences; whole-chromosome remap needs exactly one")
+    return f"{names[0]}:0-{length}"
+
 
 # ============================================================
 # Main
@@ -493,8 +511,10 @@ def main():
     parser.add_argument('--hdbscan_epsilon', type=float, default=0.25,
                         help='cluster_selection_epsilon: pairs with distance <= epsilon are merged into same cluster. 0=disabled [default=0.25]')
     parser.add_argument('--region', default=None,
-                        help='contig:start-end for arm re-mapping (remap). If set, tile per-copy and cluster the copies instead of the Otsu arms')
+                        help='contig:start-end target of arm re-mapping (remap). Remap always runs. With --region it targets this region; without it, the whole chromosome of a single-sequence reference FASTA')
     parser.add_argument('--copynum_k', type=int, default=21, help='copy-number k-mer size [21]')
+    parser.add_argument('--remap-coverage', type=float, default=0.80,
+                        help='minimum query (arm) coverage of a remap alignment used for tiling [default=0.80]')
     args = parser.parse_args()
 
     os.makedirs(args.outdir, exist_ok=True)
@@ -521,10 +541,10 @@ def main():
     filter_bed(args.bed, filtered_bed, min_size)
     extract_fasta(filtered_bed, args.ref, arms_fasta)
     if args.region:                                    # remap: cluster tiled per-copy, not Otsu arms
-        sib_input = run_remap(arms_fasta, args.ref, args.region, args.outdir, args.copynum_k, args.threads)
-        shutil.copy(sib_input, arms_fasta)
+        sib_input = run_remap(arms_fasta, args.ref, args.region, args.outdir, args.copynum_k, args.threads, args.remap_coverage)
     else:
-        sib_input = arms_fasta
+        sib_input = run_remap(arms_fasta, args.ref, full_chromosome_region(args.ref), args.outdir, args.copynum_k, args.threads, args.remap_coverage)
+    shutil.copy(sib_input, arms_fasta)
     maf_path = run_sibeliaz(sib_input, sibeliaz_dir, args.sibeliaz_k, args.sibeliaz_a, args.sibeliaz_f, args.threads)
 
     perm_path = run_maf2synteny(maf_path, synteny_dir, args.maf2synteny_b)
