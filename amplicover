@@ -1,0 +1,49 @@
+#!/bin/bash
+# amplicover — top-level dispatcher
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") <subcommand> [args...]
+
+Subcommands:
+  region        Sex chromosome region classification
+  array-db      K-mer distance signal (array-mode)
+  array         Array (tandem repeat) identification
+  palarr-db     K-mer distance signal (palindrome-mode)
+  palarr        Palindrome array identification
+
+Use '$(basename "$0") <subcommand> -h' for subcommand help.
+EOF
+    exit 1
+}
+
+[ $# -lt 1 ] && usage
+case "$1" in
+    region)
+        shift
+        AMPLICOVER_INVOKED_AS="amplicover region" \
+            exec "$SCRIPT_DIR/amplicover-region" "$@" ;;
+    array-db)
+        shift
+        AMPLICOVER_INVOKED_AS="amplicover array-db" \
+            exec "$SCRIPT_DIR/kmer_dist" "$@" ;;
+    array)
+        shift
+        AMPLICOVER_INVOKED_AS="amplicover array" \
+            exec "$SCRIPT_DIR/amplicover-array" "$@" ;;
+    palarr-db)
+        shift
+        AMPLICOVER_INVOKED_AS="amplicover palarr-db" \
+            exec "$SCRIPT_DIR/kmer_dist_palindrome" "$@" ;;
+    palarr)
+        shift
+        AMPLICOVER_INVOKED_AS="amplicover palarr" \
+            exec "$SCRIPT_DIR/amplicover-palarr" "$@" ;;
+    -h|--help|help)
+        usage ;;
+    *)
+        echo "Unknown subcommand: $1" >&2
+        usage ;;
+esac

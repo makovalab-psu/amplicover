@@ -1,0 +1,152 @@
+#!/bin/bash
+# kmer_dist_palindrome — Canonical k-mer F/R distance bedGraphs + median smoothing
+set -euo pipefail
+USAGE_NAME="${AMPLICOVER_INVOKED_AS:-$(basename "$0")}"
+
+THREADS=4
+MEM=20
+WIN=1001
+KMER=21
+KDB=""
+PREFIX=""
+
+usage() {
+    cat <<EOF
+Usage: $USAGE_NAME [OPTIONS] <fasta>
+
+Computes canonical k-mer F/R distance bedGraphs (median-smoothed)
+for palindrome detection (kmer_state_machine.py input).
+
+Required:
+  fasta              Input reference FASTA
+
+Options:
+  -d <path>          Meryl DB path (used if exists, else built [./<fasta_basename>.meryl])
+  -p <str>           Output prefix  [./<fasta_basename>]
+  -t <int>           Threads  [4]
+  -m <int>           Memory in GB  [20]
+  -w <int>           Median filter window size in bp  [1001]
+  -k <int>           K-mer size (only used if meryl DB built here)  [21]
+  -h                 This help
+
+Outputs:
+  <prefix>.kdistF.bedGraph         Raw F-direction
+  <prefix>.kdistR.bedGraph         Raw R-direction
+  <prefix>.kdistF.smooth.bedGraph  Median-smoothed F
+  <prefix>.kdistR.smooth.bedGraph  Median-smoothed R
+
+EOF
+    exit 0
+}
+
+while getopts "t:m:w:k:d:p:h" opt; do
+    case $opt in
+        t) THREADS="$OPTARG" ;;
+        m) MEM="$OPTARG" ;;
+        w) WIN="$OPTARG" ;;
+        k) KMER="$OPTARG" ;;
+        d) KDB="$OPTARG" ;;
+        p) PREFIX="$OPTARG" ;;
+        h) usage ;;
+        *) echo "Invalid option. Use -h for help." >&2; exit 1 ;;
+    esac
+done
+shift $((OPTIND-1))
+
+if [ $# -lt 1 ]; then
+    echo "Error: Missing fasta arguments" >&2
+    echo "Use -h for help" >&2
+    exit 1
+fi
+
+INPUT_FASTA="$1"
+[ -z "$KDB" ]    && KDB="$(basename "${INPUT_FASTA%.*}").meryl"
+[ -z "$PREFIX" ] && PREFIX="$(basename "${INPUT_FASTA%.*}")"
+
+# Dependency check
+command -v meryl-lookup &> /dev/null || { echo "[ERROR] meryl-lookup not in PATH" >&2; exit 1; }
+python3 -c "import pandas, numpy" &> /dev/null || { echo "[ERROR] python3 with pandas+numpy not available" >&2; exit 1; }
+
+
+# Auto-build meryl DB if missing
+if [ ! -d "$KDB" ]; then
+    echo "[$(date '+%H:%M:%S')] meryl DB not found, building: $KDB (k=$KMER)"
+    command -v meryl &> /dev/null || { echo "[ERROR] meryl not in PATH" >&2; exit 1; }
+    meryl k="$KMER" memory="$MEM" threads="$THREADS" count "$INPUT_FASTA" output "$KDB"
+fi
+
+WORKDIR=$(dirname "$PREFIX")
+TMPDIR="$WORKDIR/tmp_palarrkdist_$$"
+TDB="$WORKDIR/tdb_palarr_$$.txt"
+mkdir -p "$TMPDIR"
+trap "rm -rf $TMPDIR $TDB" EXIT
+
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] ===== K-mer dist (palindrome) ====="
+echo "  FASTA:  $INPUT_FASTA"
+echo "  KDB:    $KDB"
+echo "  Prefix: $PREFIX"
+echo "  Window: $WIN bp"
+
+# === Step 1: meryl-lookup -> canonical TDB ===
+echo "[$(date '+%H:%M:%S')] Step 1: meryl-lookup with canonical k-mer"
+echo "[CMD] meryl-lookup -threads $THREADS -memory $MEM -dump -sequence $INPUT_FASTA -mers $KDB/ | awk (canonical)"
+meryl-lookup -threads "$THREADS" -memory "$MEM" -dump -sequence "$INPUT_FASTA" -mers "$KDB/" | \
+  awk -F"\t" 'BEGIN{OFS="\t"}{can=($5<$7?$5:$7); print $1, $3, $3+1, $6+$8, can}' > "$TDB"
+
+# === Step 1.5: Gap-fill ===   # patch: 20260518
+echo "[$(date '+%H:%M:%S')] Step 1.5: Gap-fill"
+awk -F"\t" 'BEGIN{OFS="\t"; nxt=0}
+{
+    seq=$1; pos=$2
+    while(nxt < pos){
+        print seq, nxt, nxt+1, 0, "GAP_"nxt
+        nxt++
+    }
+    print $0
+    nxt = pos + 1
+}' "$TDB" > "${TDB}.gapfill"
+mv "${TDB}.gapfill" "$TDB"
+
+# === Step 2: F/R canonical-key sort + dist (sequential, full $MEM/$THREADS) ===
+F_RAW="${PREFIX}.kdistF.bedGraph"
+R_RAW="${PREFIX}.kdistR.bedGraph"
+
+echo "[$(date '+%H:%M:%S')] Step 2a: Forward dist"
+LC_ALL=C sort -k5,5 -k2,2n --parallel="$THREADS" -S "${MEM}G" -T "$TMPDIR" "$TDB" | \
+  awk 'BEGIN{OFS="\t"} {
+    if($5==p) {dist=$2-pp; print $1,$2,$3,dist,$4}
+    else {print $1,$2,$3,0,$4}
+    p=$5; pp=$2}' | \
+  LC_ALL=C sort -k2,2n --parallel="$THREADS" -S "${MEM}G" -T "$TMPDIR" > "$F_RAW"
+
+echo "[$(date '+%H:%M:%S')] Step 2b: Reverse dist"
+LC_ALL=C sort -k5,5 -k2,2nr --parallel="$THREADS" -S "${MEM}G" -T "$TMPDIR" "$TDB" | \
+  awk 'BEGIN{OFS="\t"} {
+    if($5==p) {dist=pp-$2; print $1,$2,$3,dist,$4}
+    else {print $1,$2,$3,0,$4}
+    p=$5; pp=$2}' | \
+  LC_ALL=C sort -k2,2n --parallel="$THREADS" -S "${MEM}G" -T "$TMPDIR" > "$R_RAW"
+
+# === Step 3: median filter (F/R sequential) ===
+F_SMOOTH="${PREFIX}.kdistF.smooth.bedGraph"
+R_SMOOTH="${PREFIX}.kdistR.smooth.bedGraph"
+
+echo "[$(date '+%H:%M:%S')] Step 3: Median filter (window=$WIN bp, gap-aware)"   # patch: 20260518
+python3 - <<EOF
+import pandas as pd
+import numpy as np
+
+for raw, out in [("$F_RAW", "$F_SMOOTH"), ("$R_RAW", "$R_SMOOTH")]:
+    df = pd.read_csv(raw, sep="\t", header=None, names=["c","s","e","v","freq"])
+    df.loc[df["freq"] == 0, "v"] = np.nan
+    df["v"] = df["v"].rolling($WIN, center=True, min_periods=1).median().fillna(0)
+    df[["c","s","e","v"]].to_csv(out, sep="\t", header=False, index=False, float_format="%.1f")
+    print(f"  written: {out}", flush=True)
+EOF
+
+
+echo "[$(date '+%H:%M:%S')] ===== Done ====="
+echo "  Raw F:      $F_RAW"
+echo "  Raw R:      $R_RAW"
+echo "  Smoothed F: $F_SMOOTH"
+echo "  Smoothed R: $R_SMOOTH"

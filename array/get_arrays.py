@@ -724,8 +724,10 @@ def Forgap_alignment(fa, chrom, paf_line, offset, TINY_GAP_LEN):
     tname, tlen, tstart, tend = fields[5], int(fields[6]), int(fields[7]), int(fields[8])
     
     qpos = int(qname.split('_')[-1])
-    chrom = tname.split(':')[0]
-    tpos = int(tname.split(':')[1].split('-')[0])
+    #chrom = tname.split(':')[0]
+    #tpos = int(tname.split(':')[1].split('-')[0]) 20260517
+    chrom, region_part = tname.rsplit(':', 1)
+    tpos = int(region_part.split('-')[0])
     
     qabs = qpos + qstart
     tabs = tpos + tstart
@@ -842,6 +844,8 @@ def get_units(arrays, chrom, fasta_path, secondary_cut, unit_sim_cut, df):
                     print(f"[WARNING] no alignment found {chrom}:{start}-{end} mode={mode} head_size={head_size}, q_start={q_start}, q_end={q_end}")
                     continue
                 cols = line.split("\t")
+                if cols[4] != "+":  # PATCH 0.4.4: an inverted copy is not a tandem unit
+                    continue
 
                 tstart, tend, nmatch, alen, qlen = int(cols[7]), int(cols[8]),int(cols[9]), int(cols[10]), int(cols[1])
                 
@@ -927,6 +931,9 @@ def get_units(arrays, chrom, fasta_path, secondary_cut, unit_sim_cut, df):
                 if not line:
                     raise RuntimeError (f"no alignment found in terminal identification {chrom}:{start}-{end} mode={mode} head_size={head_size}, q_start={q_start}, q_end={q_end}, r_start={r_start}, r_end={r_end}")
                 cols = line.split("\t")
+                if cols[4] != "+":  # PATCH 0.4.4: an inverted copy is not a tandem unit
+                    continue
+
                 tstart, tend, nmatch, alen, qlen = int(cols[7]), int(cols[8]),int(cols[9]), int(cols[10]), int(cols[1])
                 gstart, gend = r_start + tstart, r_start + tend
 
@@ -1160,6 +1167,8 @@ def prepare_refined_units_for_bed(hit_info, mode, UNIT_MERGE_POWER, paf_text_lon
         if not line:
             continue
         cols = line.split("\t")
+        if cols[4] != "+":  # PATCH 0.4.4: an inverted copy is not a tandem unit
+            continue
         tstart, tend = int(cols[7]), int(cols[8])
         nmatch, alen, qlen = int(cols[9]), int(cols[10]), int(cols[1])
         gstart, gend = start + tstart, start + tend

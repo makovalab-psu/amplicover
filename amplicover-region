@@ -1,0 +1,303 @@
+#!/bin/bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+USAGE_NAME="${AMPLICOVER_INVOKED_AS:-$(basename "$0")}"
+# ============================================================
+# amplicover-region — Sex chromosome region classification pipeline
+#
+# Pipeline:
+#   1. samtools faidx (target fasta)
+#   2. meryl count (query & target)
+#   3. meryl-lookup dump (query->target, target->target)
+#   4. awk sliding window smoothing (qprop, tmult1_prop, tmult_mean)
+#   5. paste -> subsampled TSV for plotting
+#   6. (optional) R GMM threshold estimation + 2D plot
+#   7. python region_classifier.py
+# ============================================================
+
+usage() {
+    cat <<EOF
+Usage: $USAGE_NAME [OPTIONS] -t <FILE> -q <FILE>
+
+Required:
+  -t <path>          Target sex chromosome fasta (e.g. Cattle_Y.fasta)
+  -q <path>          Query sex chromosome fasta (e.g. Cattle_X.fasta)
+
+Optional:
+  -o <path>          Output directory  [.]
+
+Meryl:
+  -k <int>           K-mer size  [21]
+  -p <int>           Threads for meryl  [1]
+  -m <int>           Memory (GB) for meryl  [10]
+
+Smoothing:
+  -w <int>           Sliding window size (bp)  [10000]
+
+Threshold (manual override; else -e or hardcoded fallback):
+  -Q <float>         Homologous threshold for query proportion  [0.60]
+  -M <float>         Ampliconic threshold for target mult1 proportion  [0.25]
+  -A <float>         Satellite threshold for target mean multiplicity  [200]
+  -e                 Enable R K-means auto-estimation of thresholds
+
+Python annotator:
+  -T <int>           Tolerance buffer (bp)  [10000]
+  -L <int>           Continuous violation length to confirm transition  [2000]
+  -E <float>         Epsilon for recovery detection  [0.02]
+  -S <int>           Short homologous region cutoff (bp)  [100000]
+  -B <int>           Boundary refinement search range (bp)  [10000]
+  -W <int>           Slope calculation window size (bp)  [2000]
+  -F <int>           Smoothing window offset for end correction (bp)  [10000]
+
+Path override (long-only, rare):
+  --annotator <path>     Path to region_classifier.py  [<SCRIPT_DIR>/region/region_classifier.py]
+  --rscript <path>       Path to estimate_threshold.R  [<SCRIPT_DIR>/region/estimate_threshold.R]
+
+Other:
+  -h                 Help
+
+Example:
+  $USAGE_NAME -t Cattle_Y.fasta -q Cattle_X.fasta -o regionclass_out -k 21 -p 8
+
+EOF
+    exit 1
+}
+
+# ============================================================
+# Defaults
+# ============================================================
+TARGET_FASTA=""
+QUERY_FASTA=""
+KMER=21
+THREADS=1
+MERYL_MEMORY=10
+WINDOW=10000
+QPROP_THRESH=""
+TMULT1_THRESH=""
+TMULT_MEAN_THRESH=""
+ESTIMATE_THRESH=false
+WIN_TER=10000
+LEN_TER_CUT=2000
+EPS_UP=0.02
+SHORT_CUTOFF=100000
+WIN_BOUNDARY=10000
+SLOPE_WIN=2000
+WINDOW_OFFSET=10000
+OUTDIR="."
+ANNOTATOR="$SCRIPT_DIR/region/region_classifier.py"
+RSCRIPT="$SCRIPT_DIR/region/estimate_threshold.R"
+
+# ============================================================
+# Parse arguments
+# ============================================================
+while getopts "t:q:o:k:p:m:w:Q:M:A:eT:L:E:S:B:W:F:-:h" opt; do
+    case $opt in
+        t) TARGET_FASTA="$OPTARG" ;;
+        q) QUERY_FASTA="$OPTARG" ;;
+        o) OUTDIR="$OPTARG" ;;
+        k) KMER="$OPTARG" ;;
+        p) THREADS="$OPTARG" ;;
+        m) MERYL_MEMORY="$OPTARG" ;;
+        w) WINDOW="$OPTARG" ;;
+        Q) QPROP_THRESH="$OPTARG" ;;
+        M) TMULT1_THRESH="$OPTARG" ;;
+        A) TMULT_MEAN_THRESH="$OPTARG" ;;
+        e) ESTIMATE_THRESH=true ;;
+        T) WIN_TER="$OPTARG" ;;
+        L) LEN_TER_CUT="$OPTARG" ;;
+        E) EPS_UP="$OPTARG" ;;
+        S) SHORT_CUTOFF="$OPTARG" ;;
+        B) WIN_BOUNDARY="$OPTARG" ;;
+        W) SLOPE_WIN="$OPTARG" ;;
+        F) WINDOW_OFFSET="$OPTARG" ;;
+        -) case "${OPTARG}" in
+               annotator) ANNOTATOR="${!OPTIND}"; OPTIND=$((OPTIND+1)) ;;
+               rscript)   RSCRIPT="${!OPTIND}";   OPTIND=$((OPTIND+1)) ;;
+               *) echo "Unknown option: --$OPTARG" >&2; usage ;;
+           esac ;;
+        h) usage ;;
+        *) usage ;;
+    esac
+done
+shift $((OPTIND-1))
+
+if [[ -z "$TARGET_FASTA" || -z "$QUERY_FASTA" ]]; then
+    echo "ERROR: -t, -q are required."
+    usage
+fi
+
+# ============================================================
+# Derive names
+# ============================================================
+TARGET_BASE=$(basename "$TARGET_FASTA" | sed 's/\.\(fasta\|fa\|fna\)$//')
+QUERY_BASE=$(basename "$QUERY_FASTA" | sed 's/\.\(fasta\|fa\|fna\)$//')
+
+mkdir -p "$OUTDIR"
+
+# ============================================================
+# Step 1: Check fasta index
+# ============================================================
+echo "=== Step 1: Check fasta index ==="
+if [[ ! -f "${TARGET_FASTA}.fai" ]]; then
+    echo "  ${TARGET_FASTA}.fai not found, generating..."
+    samtools faidx "$TARGET_FASTA"
+else
+    echo "  ${TARGET_FASTA}.fai found, pass."
+fi
+
+# ============================================================
+# Step 2: meryl count
+# ============================================================
+echo "=== Step 2: meryl count ==="
+QUERY_MERYL="${OUTDIR}/${QUERY_BASE}.meryl"
+TARGET_MERYL="${OUTDIR}/${TARGET_BASE}.meryl"
+
+if [[ ! -d "$QUERY_MERYL" ]]; then
+    echo "  Counting query k-mers: $QUERY_FASTA"
+    meryl k="$KMER" memory="$MERYL_MEMORY" threads="$THREADS" count "$QUERY_FASTA" output "$QUERY_MERYL"
+fi
+
+if [[ ! -d "$TARGET_MERYL" ]]; then
+    echo "  Counting target k-mers: $TARGET_FASTA"
+    meryl k="$KMER" memory="$MERYL_MEMORY" threads="$THREADS" count "$TARGET_FASTA" output "$TARGET_MERYL"
+fi
+
+# ============================================================
+# Step 3: meryl-lookup dump
+# ============================================================
+echo "=== Step 3: meryl-lookup dump ==="
+QUERY_TARGET_DUMP="${OUTDIR}/${QUERY_BASE}.${TARGET_BASE}.dump.bedGraph"
+TARGET_TARGET_DUMP="${OUTDIR}/${TARGET_BASE}.${TARGET_BASE}.dump.bedGraph"
+
+if [[ ! -f "$QUERY_TARGET_DUMP" ]]; then
+    echo "  Dumping query->target: ${QUERY_BASE} -> ${TARGET_BASE}"
+    QUERY_TARGET_DUMP_TMP="${QUERY_TARGET_DUMP}.tmp"
+    meryl-lookup -dump -threads "$THREADS" -memory 1 \
+        -sequence "$TARGET_FASTA" -mers "$QUERY_MERYL" \
+	| awk -F "\t" '{print $1"\t"$3"\t"$3+1"\t"$6+$8}' > "$QUERY_TARGET_DUMP_TMP"
+    mv "$QUERY_TARGET_DUMP_TMP" "$QUERY_TARGET_DUMP"
+fi
+
+if [[ ! -f "$TARGET_TARGET_DUMP" ]]; then
+    echo "  Dumping target->target: ${TARGET_BASE} -> ${TARGET_BASE}"
+    TARGET_TARGET_DUMP_TMP="${TARGET_TARGET_DUMP}.tmp"
+    meryl-lookup -dump -threads "$THREADS" -memory 1 \
+        -sequence "$TARGET_FASTA" -mers "$TARGET_MERYL" \
+	| awk -F "\t" '{print $1"\t"$3"\t"$3+1"\t"$6+$8}' > "$TARGET_TARGET_DUMP_TMP"
+    mv "$TARGET_TARGET_DUMP_TMP" "$TARGET_TARGET_DUMP"
+fi
+
+# ============================================================
+# === Step 3.5: Gap-fill dump bedGraphs ===   # patch: 20260518
+# ============================================================
+echo "  Gap-fill dump bedGraphs..."
+for DUMP in "$QUERY_TARGET_DUMP" "$TARGET_TARGET_DUMP"; do
+    awk -F"\t" 'BEGIN{OFS="\t"; nxt=0}
+    {
+        seq=$1; pos=$2
+        while(nxt < pos){
+            print seq, nxt, nxt+1, 0
+            nxt++
+        }
+        print $0
+        nxt = pos + 1
+    }' "$DUMP" > "${DUMP}.gapfill"
+    mv "${DUMP}.gapfill" "$DUMP"
+done
+
+# ============================================================
+# Step 4: awk sliding window smoothing
+# ============================================================
+echo "=== Step 4: Sliding window smoothing ==="
+QPROP_BG="${OUTDIR}/${QUERY_BASE}.${TARGET_BASE}.Qprop.w${WINDOW}.bedGraph"
+TMULT1_BG="${OUTDIR}/${TARGET_BASE}.${TARGET_BASE}.Tmult1.w${WINDOW}.bedGraph"
+TMULT_MEAN_BG="${OUTDIR}/${TARGET_BASE}.${TARGET_BASE}.Tmean.w${WINDOW}.bedGraph"
+
+if [[ ! -f "$QPROP_BG" ]]; then
+    echo "  Smoothing qprop..."
+    awk -v W="$WINDOW" 'BEGIN{FS=OFS="\t"}{b=($4>0);i=$2;idx=i%W;if(i<W){a[idx]=b;s+=b}else{s-=a[idx];a[idx]=b;s+=b} if(i>=W-1){st=i-W+1;print $1,st,st+1,s/W}}' \
+        "$QUERY_TARGET_DUMP" > "$QPROP_BG"
+fi
+
+if [[ ! -f "$TMULT1_BG" ]]; then
+    echo "  Smoothing tmult1_prop..."
+    awk -v W="$WINDOW" 'BEGIN{FS=OFS="\t"}{r=($4==1)?1:0; i=$2; idx=i%W; if(i<W){a[idx]=r;s+=r}else{s-=a[idx];a[idx]=r;s+=r} if(i>=W-1){st=i-W+1;print $1,st,st+1,s/W}}' \
+        "$TARGET_TARGET_DUMP" > "$TMULT1_BG"
+fi
+
+if [[ ! -f "$TMULT_MEAN_BG" ]]; then
+    echo "  Smoothing tmult_mean..."
+    awk -v W="$WINDOW" 'BEGIN{FS=OFS="\t"}{v=$4; i=$2; idx=i%W; if(i<W){a[idx]=v;s+=v}else{s-=a[idx];a[idx]=v;s+=v} if(i>=W-1){st=i-W+1;print $1,st,st+1,s/W}}' \
+        "$TARGET_TARGET_DUMP" > "$TMULT_MEAN_BG"
+fi
+
+# ============================================================
+# Step 5: paste -> subsampled TSV for plotting
+# ============================================================
+echo "=== Step 5: Generating plot TSV ==="
+PLOT_TSV="${OUTDIR}/${TARGET_BASE}.QpropTmult1.w${WINDOW}.tsv"
+
+if [[ ! -f "$PLOT_TSV" ]]; then
+    PLOT_TSV_TMP="${PLOT_TSV}.tmp"
+    paste "$QPROP_BG" "$TMULT1_BG" "$TMULT_MEAN_BG" \
+        | awk -v W="$WINDOW" 'BEGIN{FS=OFS="\t"}{if($2%W==0)print $1,$2,$3,$4,$8,$12}' \
+        > "$PLOT_TSV_TMP"
+    mv "$PLOT_TSV_TMP" "$PLOT_TSV"
+fi
+
+# ============================================================
+# Step 6: (optional) R K-means threshold estimation + 2D plot
+# ============================================================
+echo "=== Step 6: Threshold estimation ==="
+THRESH_TXT="${OUTDIR}/${TARGET_BASE}.threshold.txt"
+PLOT_PDF="${OUTDIR}/${TARGET_BASE}.2Dplot.pdf"
+
+if [[ "$ESTIMATE_THRESH" == true ]]; then
+    echo "  Running K-means threshold estimation..."
+    Rscript "$RSCRIPT" "$PLOT_TSV" "$THRESH_TXT" "$PLOT_PDF"
+
+    # Read estimated thresholds, but keep manually specified ones
+    [[ -z "$QPROP_THRESH" ]]      && QPROP_THRESH=$(awk -F"\t" '$1=="qprop_thresh"{print $2}' "$THRESH_TXT")
+    [[ -z "$TMULT1_THRESH" ]]     && TMULT1_THRESH=$(awk -F"\t" '$1=="tmult1_thresh"{print $2}' "$THRESH_TXT")
+    [[ -z "$TMULT_MEAN_THRESH" ]] && TMULT_MEAN_THRESH=$(awk -F"\t" '$1=="tmult_mean_thresh"{print $2}' "$THRESH_TXT")
+    echo "  Thresholds: qprop=${QPROP_THRESH}, tmult1=${TMULT1_THRESH}, tmult_mean=${TMULT_MEAN_THRESH}"
+fi
+
+# Hardcoded fallback for any still-unset thresholds
+[[ -z "$QPROP_THRESH" ]]      && QPROP_THRESH=0.60
+[[ -z "$TMULT1_THRESH" ]]     && TMULT1_THRESH=0.25
+[[ -z "$TMULT_MEAN_THRESH" ]] && TMULT_MEAN_THRESH=200
+
+echo "  Final thresholds: qprop=${QPROP_THRESH}, tmult1=${TMULT1_THRESH}, tmult_mean=${TMULT_MEAN_THRESH}"
+
+# Generate 2D plot if R script exists and not already generated by -e
+if [[ "$ESTIMATE_THRESH" != true && -f "$RSCRIPT" ]]; then
+    echo "  Generating 2D plot with current thresholds..."
+    Rscript "$RSCRIPT" "$PLOT_TSV" "$THRESH_TXT" "$PLOT_PDF" "$QPROP_THRESH" "$TMULT1_THRESH" "$TMULT_MEAN_THRESH"
+fi
+
+# ============================================================
+# Step 7: python region_classifier.py
+# ============================================================
+echo "=== Step 7: Running region classifier ==="
+OUTPUT_BED="${OUTDIR}/${TARGET_BASE}.class.bed"
+
+python3 "$ANNOTATOR" \
+    --qprop "$QPROP_BG" \
+    --tmult1 "$TMULT1_BG" \
+    --tmult-mean "$TMULT_MEAN_BG" \
+    --fai "${TARGET_FASTA}.fai" \
+    --output "$OUTPUT_BED" \
+    --qprop-thresh "$QPROP_THRESH" \
+    --tmult1-thresh "$TMULT1_THRESH" \
+    --tmult-mean-thresh "$TMULT_MEAN_THRESH" \
+    --win-ter "$WIN_TER" \
+    --len-ter-cut "$LEN_TER_CUT" \
+    --eps-up "$EPS_UP" \
+    --short-cutoff "$SHORT_CUTOFF" \
+    --win-boundary "$WIN_BOUNDARY" \
+    --slope-win "$SLOPE_WIN" \
+    --window-offset "$WINDOW_OFFSET"
+
+echo "=== Done ==="
+echo "Output: $OUTPUT_BED"

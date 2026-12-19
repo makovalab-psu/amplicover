@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+USAGE_NAME="${AMPLICOVER_INVOKED_AS:-$(basename "$0")}"
 
 SIM_OPTS=""
 ARRAY_OPTS=""
@@ -10,7 +11,7 @@ OUT_BED=""
 usage() {
     cat << EOF
 Amplicover - prototype v0.1
-Usage: $0 [OPTIONS] <kdist.tsv> <ref.fasta>
+Usage: $USAGE_NAME [OPTIONS] <kdist.tsv> <ref.fasta>
 
 Required:
   input_tsv          Input TSV file
@@ -44,8 +45,8 @@ Other:
   -h                 Help
 
 Example:
-  $0 k-dist.tsv ref.fa
-  $0 -W 1000 -s 1000 -R 4.0 -d 25 -j 0.8 -o output.bed input.tsv ref.fa
+  $USAGE_NAME k-dist.tsv ref.fa
+  $USAGE_NAME -W 1000 -s 1000 -R 4.0 -d 25 -j 0.8 -o output.bed input.tsv ref.fa
 
 EOF
     exit 0
@@ -96,6 +97,13 @@ fasta=$2
 
 [ -z "$OUT_BED" ] && OUT_BED="${input}_arrays.bed"
 
+PREFIX="${input%.tsv}"
+INDEX="${PREFIX}.index"
+FORJAC="${PREFIX}.forjac"
+REVJAC="${PREFIX}.revjac"
+MINJAC="${PREFIX}.minjac"
+TDB="${PREFIX}.tdb.tsv"
+
 WIN=$(echo "$SIM_OPTS" | grep -oP '(?<=-W )[0-9]+' || echo "1000")
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] ===== Amplicover Pipeline Start ====="
@@ -104,30 +112,30 @@ echo "  FASTA: $fasta"
 echo "  Window: $WIN"
 
 
-# Step 1: Shannon entropy
+# Step 1: Shannon entropyi
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 1: Shannon-entropy calculation..."
-echo "[CMD] python3 $SCRIPT_DIR/scripts/fast_index.py -W $WIN -W2 $WIN $input ${input}_index"
-python3 "$SCRIPT_DIR/scripts/fast_index.py" -W $WIN -W2 $WIN $input ${input}_index
+echo "[CMD] python3 $SCRIPT_DIR/array/fast_index.py -W $WIN -W2 $WIN $input $INDEX"
+python3 "$SCRIPT_DIR/array/fast_index.py" -W $WIN -W2 $WIN $input $INDEX
 
 
 # Step 2: Jacu calculation (3 cores-parallel)
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 2: Soft-Jaccard calculation (parallel)..."
 
-echo "[CMD] python3 $SCRIPT_DIR/scripts/get_similarity.py $SIM_OPTS -I 7 ${input}_index ${input}_forjac"
-python3 "$SCRIPT_DIR/scripts/get_similarity.py" $SIM_OPTS -I 7 -P 0 ${input}_index ${input}_forjac &
-echo "[CMD] python3 $SCRIPT_DIR/scripts/get_similarity.py $SIM_OPTS -I 11 ${input}_index ${input}_revjac"
-python3 "$SCRIPT_DIR/scripts/get_similarity.py" $SIM_OPTS -I 11 -P 1 ${input}_index ${input}_revjac &
-echo "[CMD] python3 $SCRIPT_DIR/scripts/get_similarity.py $SIM_OPTS -I 14 ${input}_index ${input}_minjac"
-python3 "$SCRIPT_DIR/scripts/get_similarity.py" $SIM_OPTS -I 14 -P 2 ${input}_index ${input}_minjac &
+echo "[CMD] python3 $SCRIPT_DIR/array/get_similarity.py $SIM_OPTS -I 7 $INDEX $FORJAC"
+python3 "$SCRIPT_DIR/array/get_similarity.py" $SIM_OPTS -I 7 -P 0 $INDEX $FORJAC &
+echo "[CMD] python3 $SCRIPT_DIR/array/get_similarity.py $SIM_OPTS -I 11 $INDEX $REVJAC"
+python3 "$SCRIPT_DIR/array/get_similarity.py" $SIM_OPTS -I 11 -P 1 $INDEX $REVJAC &
+echo "[CMD] python3 $SCRIPT_DIR/array/get_similarity.py $SIM_OPTS -I 14 $INDEX $MINJAC"
+python3 "$SCRIPT_DIR/array/get_similarity.py" $SIM_OPTS -I 14 -P 2 $INDEX $MINJAC &
 wait
 
 
 # Step 3: Verify line counts
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 3: Verifying line counts..."
-n_index=$(wc -l < ${input}_index)
-n_for=$(wc -l < ${input}_forjac)
-n_rev=$(wc -l < ${input}_revjac)
-n_min=$(wc -l < ${input}_minjac)
+n_index=$(wc -l < $INDEX)
+n_for=$(wc -l < $FORJAC)
+n_rev=$(wc -l < $REVJAC)
+n_min=$(wc -l < $MINJAC)
 
 if [ "$n_index" != "$n_for" ] || [ "$n_index" != "$n_rev" ] || [ "$n_index" != "$n_min" ]; then
     echo "[ERROR] Line count mismatch!" >&2
@@ -138,7 +146,7 @@ if [ "$n_index" != "$n_for" ] || [ "$n_index" != "$n_rev" ] || [ "$n_index" != "
     #echo "[INFO] Checking /tmp storage:" >&2
     #df -h /tmp >&2
     #echo "[CMD] rm -f /tmp/forjac.$$ /tmp/revjac.$$ /tmp/minjac.$$"
-    rm -f ${input}_forjac ${input}_revjac ${input}_minjac
+    rm -f $FORJAC $REVJAC $MINJAC
     exit 1
 fi
 echo "[INFO] Line count verified: $n_index lines"
@@ -146,7 +154,7 @@ echo "[INFO] Line count verified: $n_index lines"
 
 # Step 4: Merge maxJacu and minJacu
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 4: Merging maxJacu and minJacu..."
-paste ${input}_index ${input}_forjac ${input}_revjac ${input}_minjac | \
+paste $INDEX $FORJAC $REVJAC $MINJAC | \
 awk -F'\t' 'BEGIN{OFS="\t"} {
     for(i=1; i<=NF-3; i++) printf "%s%s", $i, OFS
     forjac = $(NF-2)
@@ -156,23 +164,18 @@ awk -F'\t' 'BEGIN{OFS="\t"} {
     if (maxjac == 0) maxjac = "0.0"
     if (minjac == 0) minjac = "0.0"
     print maxjac, minjac
-}' > ${input}_tdb.tsv
+}' > $TDB
 
 #echo "[CMD] rm -f /tmp/forjac.$$ /tmp/revjac.$$ /tmp/minjac.$$"
-rm -f ${input}_forjac ${input}_revjac ${input}_minjac
-echo "[INFO] TDB created: ${input}_tdb.tsv"
-
+rm -f $FORJAC $REVJAC $MINJAC
+echo "[INFO] TDB created: $TDB"
 
 # Step 5: Array calling
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 5: Array calling..."
-echo "[CMD] python3 $SCRIPT_DIR/scripts/get_arrays.py -i ${input}_tdb.tsv -o $OUT_BED -f $fasta -w $WIN $ARRAY_OPTS"
-python3 "$SCRIPT_DIR/scripts/get_arrays.py" -i ${input}_tdb.tsv -o $OUT_BED -f $fasta -w $WIN $ARRAY_OPTS 2> "${OUT_BED}.log"
+echo "[CMD] python3 $SCRIPT_DIR/array/get_arrays.py -i $TDB -o $OUT_BED -f $fasta -w $WIN $ARRAY_OPTS"
+python3 "$SCRIPT_DIR/array/get_arrays.py" -i $TDB -o $OUT_BED -f $fasta -w $WIN $ARRAY_OPTS 2> "${OUT_BED}.log"
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] ===== Pipeline Complete ====="
-echo "  Output TDB: ${input}_tdb.tsv"
+echo "  Output TDB: $TDB"
 echo "  Output BED: $OUT_BED"
-
-# Step 6: Amplicon calling
-
-
 

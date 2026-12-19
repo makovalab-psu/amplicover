@@ -1,0 +1,254 @@
+#!/bin/bash
+# amplicover-palarr — Palindrome arm identification pipeline
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Defaults
+OUTDIR="."
+PREFIX=""
+THREADS=1
+REGION=""
+MM2_OPTS=""
+
+SM_OPTS=""
+REJOIN_OPTS=""
+RESCUE_OPTS=""
+GROUP_OPTS=""
+DEDUP_OPTS=""
+LINEAGE_OPTS=""
+SWEEP_OPTS=""
+USAGE_NAME="${AMPLICOVER_INVOKED_AS:-$(basename "$0")}"
+
+usage() {
+    cat <<EOF
+Amplicover-palarr - palindrome arm identification pipeline
+Usage: $USAGE_NAME [OPTIONS] <ref.fa> <F.bedGraph> <R.bedGraph>
+
+Required:
+  ref.fa             Input reference FASTA (indexed)
+  F.bedGraph         F-direction median bedGraph
+  R.bedGraph         R-direction median bedGraph
+
+Global (optional):
+  -p <str>           Output file prefix  [<ref basename>]
+  -t <int>           Threads (lineage + sweep)  [1]
+  -o <path>          Output directory  [./]
+
+State machine options:
+  -R <str>           Region filter chr:start-end
+  -T <float>         Palindrome slope tolerance  [0.1]
+  -D <int>           Pal track finalize distance  [100000]
+  -S <int>           Pal minimum span  [5000]
+  -M <float>         2nd slope merge tolerance  [0.2]
+  -L <int>           Lookahead confirm length  [100]
+  -E <int>           Tertiary slope check window  [100]
+  -e <float>         Tertiary slope tolerance  [0.2]
+  -C <float>         Minimum coverage to keep track  [0.3]
+
+Inner palindrome rejoin options:
+  -j <float>         Min proportion of slope-matching positions  [0.2]
+  -x <float>         Max extend range as ratio of clipped size  [1.2]
+  -P <int>           Min palindrome length for inner segmentation  [10000]
+
+Group tracks options:
+  -g <float>         Min k-mer overlap for pal pairing  [0.5]
+
+Dedup options:
+  -d <float>         Genomic overlap threshold for dedup  [0.5]
+
+Lineage sorting options:
+  -m <int>           Min arm size to include  [0]
+  -k <int>           Copy-number k-mer size [21]
+  -K <int>           sibeliaz k-mer size  [15]
+  -A <int>           sibeliaz k-mer abundance filter  [150]
+  -B <int>           maf2synteny minimum block size  [500]
+
+Cluster mapping sweep options:
+  -n <float>         Epsilon sweep minimum  [0.0]
+  -N <float>         Epsilon sweep maximum  [0.5]
+  -s <float>         Epsilon sweep step  [0.02]
+  -c <int>           HDBSCAN min cluster size  [5]
+  -O <str>           minimap2 options (quoted)
+                     ['-ax asm20 -k 15 -r 5000,100000 --secondary=no -L --cs --eqx']
+
+Other:
+  -h                 Help
+
+Example:
+  $USAGE_NAME -o palarr_out -t 8 Cattle_Y.fa F.median1001.bedGraph R.median1001.bedGraph
+
+EOF
+    exit 0
+}
+
+while getopts "o:p:t:R:T:D:S:M:L:E:e:C:j:x:P:g:k:d:m:K:A:B:n:N:s:c:O:h" opt; do
+    case $opt in
+        o) OUTDIR="$OPTARG" ;;
+        p) PREFIX="$OPTARG" ;;
+        t) THREADS="$OPTARG" ;;
+        R) REGION="$OPTARG"; SM_OPTS="$SM_OPTS --region $OPTARG" ;;
+        T) SM_OPTS="$SM_OPTS --pal_tol $OPTARG" ;;
+        D) SM_OPTS="$SM_OPTS --pal_finalize_dist $OPTARG" ;;
+        S) SM_OPTS="$SM_OPTS --pal_min_span $OPTARG" ;;
+        M) SM_OPTS="$SM_OPTS --merge_tol $OPTARG" ;;
+        L) SM_OPTS="$SM_OPTS --lookahead_len $OPTARG" ;;
+        E) SM_OPTS="$SM_OPTS --tertiary_dist $OPTARG" ;;
+        e) SM_OPTS="$SM_OPTS --tertiary_tol $OPTARG" ;;
+        C) SM_OPTS="$SM_OPTS --coverage_min $OPTARG" ;;
+        j) REJOIN_OPTS="$REJOIN_OPTS --min_proportion $OPTARG" ;;
+        x) REJOIN_OPTS="$REJOIN_OPTS --extend_ratio $OPTARG" ;;
+        P) REJOIN_OPTS="$REJOIN_OPTS --min_pal_len $OPTARG" ;;
+	g) GROUP_OPTS="$GROUP_OPTS --pal_overlap_min $OPTARG" ;;
+	k) LINEAGE_OPTS="$LINEAGE_OPTS --copynum_k $OPTARG" ;;
+        d) DEDUP_OPTS="$DEDUP_OPTS --overlap_threshold $OPTARG" ;;
+        m) LINEAGE_OPTS="$LINEAGE_OPTS --min_size $OPTARG" ;;
+        K) LINEAGE_OPTS="$LINEAGE_OPTS --sibeliaz_k $OPTARG" ;;
+        A) LINEAGE_OPTS="$LINEAGE_OPTS --sibeliaz_a $OPTARG" ;;
+        B) LINEAGE_OPTS="$LINEAGE_OPTS --maf2synteny_b $OPTARG" ;;
+        n) SWEEP_OPTS="$SWEEP_OPTS --eps_min $OPTARG" ;;
+        N) SWEEP_OPTS="$SWEEP_OPTS --eps_max $OPTARG" ;;
+        s) SWEEP_OPTS="$SWEEP_OPTS --eps_step $OPTARG" ;;
+        c) SWEEP_OPTS="$SWEEP_OPTS --min_cluster_size $OPTARG" ;;
+        O) MM2_OPTS="$OPTARG" ;;
+        h) usage ;;
+        *) echo "Invalid option. Use -h for help." >&2; exit 1 ;;
+    esac
+done
+
+shift $((OPTIND-1))
+if [ $# -lt 3 ]; then
+    echo "Error: 3 positional arguments required (ref.fa F.bedGraph R.bedGraph)" >&2
+    echo "Use -h for help" >&2
+    exit 1
+fi
+REF="$1"
+SIGNAL_F="$2"
+SIGNAL_R="$3"
+
+# Default prefix
+[ -z "$PREFIX" ] && PREFIX=$(basename "$REF" | sed 's/\.\(fasta\|fa\|fna\)$//')
+
+# Compose group/lineage/sweep opts
+GROUP_OPTS="$GROUP_OPTS --ref $REF"
+[ -n "$REGION" ] && GROUP_OPTS="$GROUP_OPTS --region $REGION"
+
+LINEAGE_OPTS="$LINEAGE_OPTS --threads $THREADS"
+SWEEP_OPTS="$SWEEP_OPTS --threads $THREADS"
+
+mkdir -p "$OUTDIR"
+
+# Output paths
+SM_BED="$OUTDIR/${PREFIX}_sm_strict.bed"
+REFINED_BED="$OUTDIR/${PREFIX}_refined.bed"
+GROUPED_BED="$OUTDIR/${PREFIX}_grouped.bed"
+GROUPED_BEDPE="$OUTDIR/${PREFIX}_grouped.bedpe"
+GROUPED_DEDUP_BED="$OUTDIR/${PREFIX}_grouped_dedup.bed"
+INNER_TMP="$OUTDIR/${PREFIX}_inner_rejoin_tmp"
+LINEAGE_DIR="$OUTDIR/${PREFIX}_lineage"
+SWEEP_DIR="$OUTDIR/${PREFIX}_sweep"
+PLOT_PNG="$OUTDIR/${PREFIX}_cluster_evaluation.png"
+
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] ===== Amplicover-palarr Pipeline Start ====="
+echo "  Ref:     $REF"
+echo "  F sig:   $SIGNAL_F"
+echo "  R sig:   $SIGNAL_R"
+echo "  Outdir:  $OUTDIR"
+echo "  Prefix:  $PREFIX"
+echo "  Threads: $THREADS"
+
+
+# Step 1: State machine
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 1: State machine"
+echo "[CMD] python3 $SCRIPT_DIR/palarr/kmer_state_machine.py --signal_f $SIGNAL_F --signal_r $SIGNAL_R --output $SM_BED $SM_OPTS"
+python3 "$SCRIPT_DIR/palarr/kmer_state_machine.py" \
+    --signal_f "$SIGNAL_F" --signal_r "$SIGNAL_R" \
+    --output "$SM_BED" $SM_OPTS
+
+
+# Step 2: Inner palindrome rejoin
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 2: Inner palindrome rejoin"
+echo "[CMD] python3 $SCRIPT_DIR/palarr/run_inner_rejoin.py --bed $SM_BED --ref $REF --signal_f $SIGNAL_F --signal_r $SIGNAL_R --output $REFINED_BED --workdir $INNER_TMP $REJOIN_OPTS"
+python3 "$SCRIPT_DIR/palarr/run_inner_rejoin.py" \
+    --bed "$SM_BED" --ref "$REF" \
+    --signal_f "$SIGNAL_F" --signal_r "$SIGNAL_R" \
+    --output "$REFINED_BED" \
+    --workdir "$INNER_TMP" \
+    $REJOIN_OPTS
+
+
+# Step 3: Rescue clipped
+#echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 3: Rescue clipped"
+#echo "[CMD] python3 $SCRIPT_DIR/palarr/rescue_clipped.py --bed $REFINED_BED --ref $REF --output $RESCUED_BED $RESCUE_OPTS"
+#python3 "$SCRIPT_DIR/palarr/rescue_clipped.py" \
+#    --bed "$REFINED_BED" --ref "$REF" \
+#    --output "$RESCUED_BED" \
+#    $RESCUE_OPTS
+
+
+# Step 4: Group tracks
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 4: Group tracks"
+echo "[CMD] python3 $SCRIPT_DIR/palarr/group_tracks.py --bed $REFINED_BED --signal_f $SIGNAL_F --signal_r $SIGNAL_R --output $GROUPED_BED --output_bedpe $GROUPED_BEDPE $GROUP_OPTS"
+python3 "$SCRIPT_DIR/palarr/group_tracks.py" \
+    --bed "$REFINED_BED" \
+    --signal_f "$SIGNAL_F" --signal_r "$SIGNAL_R" \
+    --output "$GROUPED_BED" --output_bedpe "$GROUPED_BEDPE" \
+    $GROUP_OPTS
+
+
+# Step 5: Dedup
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 5: Dedup"
+echo "[CMD] python3 $SCRIPT_DIR/palarr/dedup_grouped.py --bed $GROUPED_BED --output $GROUPED_DEDUP_BED $DEDUP_OPTS"
+python3 "$SCRIPT_DIR/palarr/dedup_grouped.py" \
+    --bed "$GROUPED_BED" \
+    --output "$GROUPED_DEDUP_BED" \
+    $DEDUP_OPTS
+
+
+# Step 6: Lineage sorting
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 6: Lineage sorting"
+echo "[CMD] python3 $SCRIPT_DIR/palarr/lineage_sorting.py --bed $GROUPED_DEDUP_BED --ref $REF --outdir $LINEAGE_DIR $LINEAGE_OPTS"
+python3 "$SCRIPT_DIR/palarr/lineage_sorting.py" \
+    --bed "$GROUPED_DEDUP_BED" --ref "$REF" \
+    --outdir "$LINEAGE_DIR" \
+    ${REGION:+--region "$REGION"} \
+    $LINEAGE_OPTS || { rc=$?; if [ "$rc" -eq 42 ]; then echo "[SKIP] no palindrome array (lineage); skip region"; exit 0; fi; exit "$rc"; }
+
+
+# Step 7: Cluster mapping sweep
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 7: Cluster mapping sweep"
+echo "[CMD] python3 $SCRIPT_DIR/palarr/cluster_mapping_sweep.py --distance_matrix $LINEAGE_DIR/distance_matrix.tsv --arms_fasta $LINEAGE_DIR/arms.fasta --outdir $SWEEP_DIR $SWEEP_OPTS ${MM2_OPTS:+--mm2_opts \"$MM2_OPTS\"}"
+
+if [ -n "$MM2_OPTS" ]; then
+    python3 "$SCRIPT_DIR/palarr/cluster_mapping_sweep.py" \
+        --distance_matrix "$LINEAGE_DIR/distance_matrix.tsv" \
+        --arms_fasta "$LINEAGE_DIR/arms.fasta" \
+        --outdir "$SWEEP_DIR" \
+        $SWEEP_OPTS \
+	--mm2_opts "$MM2_OPTS" || { rc=$?; if [ "$rc" -eq 42 ]; then echo "[SKIP] no palindrome array (sweep); skip region"; exit 0; fi; exit "$rc"; }
+else
+    python3 "$SCRIPT_DIR/palarr/cluster_mapping_sweep.py" \
+        --distance_matrix "$LINEAGE_DIR/distance_matrix.tsv" \
+        --arms_fasta "$LINEAGE_DIR/arms.fasta" \
+        --outdir "$SWEEP_DIR" \
+	$SWEEP_OPTS || { rc=$?; if [ "$rc" -eq 42 ]; then echo "[SKIP] no palindrome array (sweep); skip region"; exit 0; fi; exit "$rc"; }
+fi
+
+
+# Step 8: Plot cluster evaluation
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Step 8: Plot cluster evaluation"
+echo "[CMD] python3 $SCRIPT_DIR/palarr/plot_cluster_evaluation.py --sweep_dir $SWEEP_DIR --out $PLOT_PNG"
+python3 "$SCRIPT_DIR/palarr/plot_cluster_evaluation.py" \
+    --sweep_dir "$SWEEP_DIR" \
+    --out "$PLOT_PNG"
+
+
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] ===== Pipeline Complete ====="
+echo "  SM strict:     $SM_BED"
+echo "  Refined:       $REFINED_BED"
+echo "  Grouped:       $GROUPED_BED"
+echo "  BEDPE:         $GROUPED_BEDPE"
+echo "  Grouped dedup: $GROUPED_DEDUP_BED"
+echo "  Lineage:       $LINEAGE_DIR"
+echo "  Sweep:         $SWEEP_DIR"
+echo "  Plot:          $PLOT_PNG"

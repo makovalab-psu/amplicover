@@ -155,7 +155,7 @@ def main():
 
     start_time = time.time()
 
-    # 1. 14번째 컬럼만 읽기
+    # 1. Read only column 14
     print(f"[{time.strftime('%H:%M:%S')}] Reading distance column...")
     read_start = time.time()
     dist_series = pd.read_csv(args.input_tsv, sep="\t", header=None,
@@ -169,21 +169,21 @@ def main():
     geary = np.full(n, np.nan, dtype=np.float64)
     neff = np.full(n, np.nan, dtype=np.float64)
 
-    # 2. 계산
+    # 2. Compute
     print(f"[{time.strftime('%H:%M:%S')}] Computing metrics...")
     calc_start = time.time()
     compute_metrics_numba(dist_series, args.window_size, shannon, run_cnt, geary, neff)
     calc_time = time.time() - calc_start
     print(f"[{time.strftime('%H:%M:%S')}] Computation complete ({calc_time:.1f}s)")
 
-    # 3. neff window 계산 (Forward-looking!)
+    # 3. Compute neff windows (Forward-looking!)
     print(f"[{time.strftime('%H:%M:%S')}] Computing neff windows...")
     window_start = time.time()
 
     shift = args.window_size - 1
     W2 = args.neff_summary_window
 
-    # shift 적용
+    # Apply shift
     neff_shifted = np.roll(neff, -shift)
     shannon_shifted = np.roll(shannon, -shift)
     run_shifted = np.roll(run_cnt, -shift)
@@ -201,7 +201,7 @@ def main():
     window_time = time.time() - window_start
     print(f"[{time.strftime('%H:%M:%S')}] Window computation complete ({window_time:.1f}s)")
 
-    # 4. 출력 (청크 단위)
+    # 4. Write output (in chunks)
     print(f"[{time.strftime('%H:%M:%S')}] Writing output in chunks...")
     write_start = time.time()
 
@@ -210,12 +210,12 @@ def main():
                                 chunksize=args.chunksize)
 
     for chunk_idx, chunk in enumerate(chunk_reader):
-        chunk = chunk.reset_index(drop=True)  # 인덱스 리셋
+        chunk = chunk.reset_index(drop=True)  # reset index
 
         start_idx = chunk_idx * args.chunksize
         end_idx = start_idx + len(chunk)
 
-        # 결과 추가 (컬럼 번호로 명시)
+        # Add results (by explicit column number)
         chunk[16] = shannon_shifted[start_idx:end_idx]
         chunk[17] = run_shifted[start_idx:end_idx]
         chunk[18] = geary_shifted[start_idx:end_idx]
@@ -223,7 +223,7 @@ def main():
         chunk[20] = neff_mean[start_idx:end_idx]
         chunk[21] = neff_std[start_idx:end_idx]
 
-        # NA 처리
+        # NA handling
         chunk[16] = chunk[16].apply(
             lambda x: f"{x:.6f}" if not np.isnan(x) else "NA")
         chunk[17] = chunk[17].apply(
@@ -237,12 +237,12 @@ def main():
         chunk[21] = chunk[21].apply(
             lambda x: f"{x:.6f}" if not np.isnan(x) else "NA")
 
-        # 쓰기 (컬럼 순서 명시, lineterminator 지정)
+        # Write (explicit column order, lineterminator set)
         mode = 'w' if first_chunk else 'a'
         chunk.to_csv(args.output_tsv, sep="\t", header=False,
                      index=False, mode=mode,
-                     columns=list(range(22)),  # 0~21 순서대로
-                     lineterminator='\n')      # 줄바꿈 명시
+                     columns=list(range(22)),  # in order 0-21
+                     lineterminator='\n')      # explicit newline
         first_chunk = False
 
         if (chunk_idx + 1) % 10 == 0:
@@ -251,7 +251,7 @@ def main():
     write_time = time.time() - write_start
     print(f"[{time.strftime('%H:%M:%S')}] Write complete ({write_time:.1f}s)")
 
-    # 요약
+    # Summary
     total_time = time.time() - start_time
     print(f"\n=== Summary ===")
     print(f"Read:        {read_time:.1f}s ({read_time/total_time*100:.1f}%)")
